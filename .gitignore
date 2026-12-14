@@ -75,3 +75,27 @@ cmake-build-debug/
 *.pyc
 *.osa
 .vscode/settings.json
+
+# Offline wiki mirror (exam/wiki/)
+exam/wiki/
+
+# Local datasets, FPGA runtime logs, and compiled binaries
+Data/
+Datasets/
+run.txt
+vivado.jou
+vivado.log
+schur_fpga_smoke_test
+tools/schur_fpga_smoke_test
+__pycache__/
+*.so
+*.ko
+*.o
+*.a
+*.tar.gz
+*.baf64
+*.log
+*.jou
+Examples/Calibration/recorder_realsense_*
+Examples/*/*_realsense_*
+Examples_old/*/*_realsense_*_old
