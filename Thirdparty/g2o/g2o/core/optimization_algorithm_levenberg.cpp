@@ -28,6 +28,7 @@
 // - Stop criterium (solve function)
 
 #include "optimization_algorithm_levenberg.h"
+#include "ba_capture_context.h"
 
 #include <iostream>
 
@@ -99,6 +100,9 @@ namespace g2o {
     double rho=0;
     int& qmax = _levenbergIterations;
     qmax = 0;
+    // One identity covers all lambda trials of this already-built linearized
+    // system.  A new outer LM iteration always receives a new identity.
+    const uint64_t baLinearizationId = ba_fpga_capture::nextLinearizationSequence();
     do {
       _optimizer->push();
       if (globalStats) {
@@ -107,7 +111,12 @@ namespace g2o {
       }
       // update the diagonal of the system matrix
       _solver->setLambda(_currentLambda, true);
-      bool ok2 = _solver->solve();
+      bool ok2;
+      {
+        ba_fpga_capture::LmTrialScope captureTrial(_optimizer, iteration, qmax, _currentLambda,
+                                                   baLinearizationId);
+        ok2 = _solver->solve();
+      }
       if (globalStats) {
         globalStats->timeLinearSolution+=get_monotonic_time()-t;
         t=get_monotonic_time();

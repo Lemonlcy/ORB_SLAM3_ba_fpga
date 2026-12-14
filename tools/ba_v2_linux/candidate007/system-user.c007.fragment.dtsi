@@ -1,0 +1,10 @@
+/* Review-only fragment. Current generated compatible already matches.
+ * Not applied to the user's existing project or SD image in this preparation.
+ * Merge into existing system-user.dtsi; do not replace that file wholesale.
+ */
+&ba_top_wrapper_0 {
+    compatible = "xlnx,ba-v3-ddr-mailbox-7.0";
+    ba,mailbox = <&axi_bram_ctrl_0>;
+    status = "okay";
+};
+&axi_bram_ctrl_0 { status = "okay"; };

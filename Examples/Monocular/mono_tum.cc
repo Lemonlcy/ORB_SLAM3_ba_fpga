@@ -20,6 +20,7 @@
 #include<algorithm>
 #include<fstream>
 #include<chrono>
+#include<cstdlib>
 
 #include<opencv2/core/core.hpp>
 
@@ -47,7 +48,11 @@ int main(int argc, char **argv)
     int nImages = vstrImageFilenames.size();
 
     // Create SLAM system. It initializes all system threads and gets ready to process frames.
-    ORB_SLAM3::System SLAM(argv[1],argv[2],ORB_SLAM3::System::MONOCULAR,true);
+    // Keep the usual viewer by default; board scripts explicitly select headless.
+    const char* headless = std::getenv("ORB_SLAM3_HEADLESS");
+    const bool useViewer = !(headless && std::string(headless) == "1");
+    cout << "ORB viewer: " << (useViewer ? "enabled" : "disabled") << endl;
+    ORB_SLAM3::System SLAM(argv[1],argv[2],ORB_SLAM3::System::MONOCULAR,useViewer);
     float imageScale = SLAM.GetImageScale();
 
     // Vector for tracking time statistics

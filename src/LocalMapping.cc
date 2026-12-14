@@ -23,6 +23,7 @@
 #include "Optimizer.h"
 #include "Converter.h"
 #include "GeometricTools.h"
+#include "Thirdparty/g2o/g2o/core/ba_capture_context.h"
 
 #include<mutex>
 #include<chrono>
@@ -205,6 +206,15 @@ void LocalMapping::Run()
 						// 局部地图BA，不包括IMU数据
 						// 注意这里的第二个参数是按地址传递的,当这里的 mbAbortBA 状态发生变化时，能够及时执行/停止BA
                         // 局部地图优化，不包括IMU信息。优化关键帧位姿、地图点
+                        // Capture pure-visual Local BA; inertial modes remain
+                        // excluded even before their IMU initialization.
+                        const g2o::ba_fpga_capture::VisualSensor captureSensor =
+                            (!mbInertial && mpTracker) ?
+                            (mpTracker->mSensor == System::STEREO ? g2o::ba_fpga_capture::Stereo :
+                             mpTracker->mSensor == System::RGBD ? g2o::ba_fpga_capture::Rgbd :
+                             mpTracker->mSensor == System::MONOCULAR ? g2o::ba_fpga_capture::Monocular :
+                             g2o::ba_fpga_capture::Unsupported) : g2o::ba_fpga_capture::Unsupported;
+                        g2o::ba_fpga_capture::VisualCallerScope captureCaller(captureSensor);
                         Optimizer::LocalBundleAdjustment(mpCurrentKeyFrame,&mbAbortBA, mpCurrentKeyFrame->GetMap(),num_FixedKF_BA,num_OptKF_BA,num_MPs_BA,num_edges_BA);
                         b_doneLBA = true;
                     }

@@ -17,6 +17,7 @@
  */
 
 #include "Optimizer.h"
+#include "Thirdparty/g2o/g2o/core/ba_capture_context.h"
 
 #include <complex>
 
@@ -35,7 +36,13 @@
 #include "G2oTypes.h"
 #include "Converter.h"
 
+#include <chrono>
+#include <cerrno>
+#include <ctime>
+#include <fstream>
 #include <mutex>
+#include <sstream>
+#include <sys/stat.h>
 
 #include "OptimizableTypes.h"
 
@@ -45,6 +52,151 @@ bool sortByVal(const pair<MapPoint *, int> &a, const pair<MapPoint *, int> &b)
 {
     return (a.second < b.second);
 }
+
+namespace
+{
+struct VisualLBAIORecord
+{
+    std::string source;
+    unsigned long mainKFId;
+    size_t optKFCount;
+    size_t fixedKFCount;
+    size_t mapPointCount;
+    size_t monoEdges;
+    size_t stereoEdges;
+    size_t bodyEdges;
+    size_t inputBytes;
+    size_t outputBytes;
+    size_t totalBytes;
+    double optimizeMs;
+};
+
+bool EnsureDirectory(const std::string &path)
+{
+    if (mkdir(path.c_str(), 0755) == 0)
+    {
+        return true;
+    }
+    return errno == EEXIST;
+}
+
+std::string CurrentLocalTimeString()
+{
+    const std::time_t now = std::time(NULL);
+    std::tm localTm;
+    localtime_r(&now, &localTm);
+    char buffer[32];
+    std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &localTm);
+    return std::string(buffer);
+}
+
+void WriteVisualLBAFormatFile()
+{
+    std::ofstream ofs("Data/LBA/README_format.txt", std::ios::out | std::ios::trunc);
+    if (!ofs.is_open())
+    {
+        return;
+    }
+
+    ofs << "Visual Local BA bandwidth output format\n";
+    ofs << "====================================\n";
+    ofs << "File 1: visual_lba_io_records.txt (tab separated)\n";
+    ofs << "Columns:\n";
+    ofs << "1) call_id                 : sequential id for each visual LBA call\n";
+    ofs << "2) timestamp               : local wall-clock time\n";
+    ofs << "3) source                  : caller type, LocalMappingVisualLBA or MergeVisualLBA\n";
+    ofs << "4) main_kf_id              : main/current keyframe id\n";
+    ofs << "5) opt_kf_count            : number of optimized keyframes\n";
+    ofs << "6) fixed_kf_count          : number of fixed keyframes\n";
+    ofs << "7) mappoint_count          : number of map points in this LBA\n";
+    ofs << "8) mono_edges              : number of monocular projection edges\n";
+    ofs << "9) stereo_edges            : number of stereo/RGBD projection edges\n";
+    ofs << "10) body_edges             : number of secondary-camera projection edges\n";
+    ofs << "11) input_bytes            : estimated bytes consumed by LBA\n";
+    ofs << "12) output_bytes           : estimated bytes written back to map state\n";
+    ofs << "13) total_bytes            : input_bytes + output_bytes\n";
+    ofs << "14) optimize_ms            : optimizer runtime in milliseconds\n\n";
+    ofs << "Input bytes model:\n";
+    ofs << "  pose_state_in  = (opt_kf_count + fixed_kf_count) * 7 * sizeof(double)\n";
+    ofs << "  point_state_in = mappoint_count * 3 * sizeof(double)\n";
+    ofs << "  meas_in        = mono_edges * 2 * sizeof(double)\n";
+    ofs << "                 + stereo_edges * 3 * sizeof(double)\n";
+    ofs << "                 + body_edges * 2 * sizeof(double)\n";
+    ofs << "  input_bytes    = pose_state_in + point_state_in + meas_in\n\n";
+    ofs << "Output bytes model:\n";
+    ofs << "  pose_state_out = opt_kf_count * 7 * sizeof(float)\n";
+    ofs << "  point_state_out= mappoint_count * 3 * sizeof(float)\n";
+    ofs << "  output_bytes   = pose_state_out + point_state_out\n\n";
+    ofs << "File 2: visual_lba_io_summary.txt\n";
+    ofs << "  Running totals and averages over all recorded visual LBA calls.\n";
+}
+
+void AppendVisualLBARecord(const VisualLBAIORecord &record)
+{
+    static std::mutex sMutex;
+    static size_t sCallId = 0;
+    static size_t sTotalInputBytes = 0;
+    static size_t sTotalOutputBytes = 0;
+    static double sTotalOptimizeMs = 0.0;
+    std::lock_guard<std::mutex> lock(sMutex);
+
+    if (!EnsureDirectory("Data") || !EnsureDirectory("Data/LBA"))
+    {
+        return;
+    }
+
+    WriteVisualLBAFormatFile();
+
+    ++sCallId;
+    sTotalInputBytes += record.inputBytes;
+    sTotalOutputBytes += record.outputBytes;
+    sTotalOptimizeMs += record.optimizeMs;
+
+    const std::string recordsPath = "Data/LBA/visual_lba_io_records.txt";
+    bool writeHeader = false;
+    {
+        std::ifstream ifs(recordsPath.c_str());
+        writeHeader = !ifs.good();
+    }
+
+    std::ofstream records(recordsPath.c_str(), std::ios::out | std::ios::app);
+    if (records.is_open())
+    {
+        if (writeHeader)
+        {
+            records << "call_id\ttimestamp\tsource\tmain_kf_id\topt_kf_count\tfixed_kf_count\tmappoint_count\tmono_edges\tstereo_edges\tbody_edges\tinput_bytes\toutput_bytes\ttotal_bytes\toptimize_ms\n";
+        }
+        records << sCallId << '\t'
+                << CurrentLocalTimeString() << '\t'
+                << record.source << '\t'
+                << record.mainKFId << '\t'
+                << record.optKFCount << '\t'
+                << record.fixedKFCount << '\t'
+                << record.mapPointCount << '\t'
+                << record.monoEdges << '\t'
+                << record.stereoEdges << '\t'
+                << record.bodyEdges << '\t'
+                << record.inputBytes << '\t'
+                << record.outputBytes << '\t'
+                << record.totalBytes << '\t'
+                << record.optimizeMs << '\n';
+    }
+
+    const size_t totalBytes = sTotalInputBytes + sTotalOutputBytes;
+    std::ofstream summary("Data/LBA/visual_lba_io_summary.txt", std::ios::out | std::ios::trunc);
+    if (summary.is_open())
+    {
+        summary << "visual_lba_calls=" << sCallId << '\n';
+        summary << "total_input_bytes=" << sTotalInputBytes << '\n';
+        summary << "total_output_bytes=" << sTotalOutputBytes << '\n';
+        summary << "total_bytes=" << totalBytes << '\n';
+        summary << "avg_input_bytes_per_call=" << (sCallId ? static_cast<double>(sTotalInputBytes) / static_cast<double>(sCallId) : 0.0) << '\n';
+        summary << "avg_output_bytes_per_call=" << (sCallId ? static_cast<double>(sTotalOutputBytes) / static_cast<double>(sCallId) : 0.0) << '\n';
+        summary << "avg_total_bytes_per_call=" << (sCallId ? static_cast<double>(totalBytes) / static_cast<double>(sCallId) : 0.0) << '\n';
+        summary << "avg_optimize_ms_per_call=" << (sCallId ? sTotalOptimizeMs / static_cast<double>(sCallId) : 0.0) << '\n';
+    }
+}
+} // namespace
 
 /**************************************以下为单帧优化**************************************************************/
 
@@ -1739,6 +1891,8 @@ Eigen::MatrixXd Optimizer::Marginalize(const Eigen::MatrixXd &H, const int &star
  */
 void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool *pbStopFlag, Map *pMap, int &num_fixedKF, int &num_OptKF, int &num_MPs, int &num_edges)
 {
+    // Enabled only by a pure-visual LocalMapping caller on this thread.
+    g2o::ba_fpga_capture::LocalBaScope captureLocalBa(pKF->mnId, pKF->mTimeStamp);
     // 该优化函数用于LocalMapping线程的局部BA优化
     // Local KeyFrames: First Breath Search from Current Keyframe
     list<KeyFrame *> lLocalKeyFrames;
@@ -2090,6 +2244,7 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool *pbStopFlag, Map *pMap
         }
     }
     num_edges = nEdges;
+    num_MPs = lLocalMapPoints.size();
 
     if (pbStopFlag)
         if (*pbStopFlag)
@@ -2097,7 +2252,10 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool *pbStopFlag, Map *pMap
 
     // 步骤9：开始优化
     optimizer.initializeOptimization();
+    const std::chrono::steady_clock::time_point lbaOptimizeStart = std::chrono::steady_clock::now();
     optimizer.optimize(10);
+    const std::chrono::steady_clock::time_point lbaOptimizeEnd = std::chrono::steady_clock::now();
+    const double lbaOptimizeMs = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(lbaOptimizeEnd - lbaOptimizeStart).count();
 
     vector<pair<KeyFrame *, MapPoint *>> vToErase;
     vToErase.reserve(vpEdgesMono.size() + vpEdgesBody.size() + vpEdgesStereo.size());
@@ -2185,6 +2343,31 @@ void Optimizer::LocalBundleAdjustment(KeyFrame *pKF, bool *pbStopFlag, Map *pMap
     }
 
     pMap->IncreaseChangeIndex();
+
+    const size_t poseStateInBytes = (lLocalKeyFrames.size() + lFixedCameras.size()) * 7 * sizeof(double);
+    const size_t pointStateInBytes = lLocalMapPoints.size() * 3 * sizeof(double);
+    const size_t measurementInBytes = vpEdgesMono.size() * 2 * sizeof(double)
+                                    + vpEdgesStereo.size() * 3 * sizeof(double)
+                                    + vpEdgesBody.size() * 2 * sizeof(double);
+    const size_t inputBytes = poseStateInBytes + pointStateInBytes + measurementInBytes;
+    const size_t outputBytes = lLocalKeyFrames.size() * 7 * sizeof(float)
+                             + lLocalMapPoints.size() * 3 * sizeof(float);
+    const size_t totalBytes = inputBytes + outputBytes;
+
+    VisualLBAIORecord record;
+    record.source = "LocalMappingVisualLBA";
+    record.mainKFId = pKF->mnId;
+    record.optKFCount = lLocalKeyFrames.size();
+    record.fixedKFCount = lFixedCameras.size();
+    record.mapPointCount = lLocalMapPoints.size();
+    record.monoEdges = vpEdgesMono.size();
+    record.stereoEdges = vpEdgesStereo.size();
+    record.bodyEdges = vpEdgesBody.size();
+    record.inputBytes = inputBytes;
+    record.outputBytes = outputBytes;
+    record.totalBytes = totalBytes;
+    record.optimizeMs = lbaOptimizeMs;
+    AppendVisualLBARecord(record);
 }
 
 /**
@@ -5223,6 +5406,7 @@ void Optimizer::LocalBundleAdjustment(
     // Set fixed KeyFrame vertices
     // 2. 构建固定关键帧的节点，并储存对应的MP
     int numInsertedPoints = 0;
+    size_t insertedFixedKFs = 0;
     for (KeyFrame *pKFi : vpFixedKF)
     {
         if (pKFi->isBad() || pKFi->GetMap() != pCurrentMap)
@@ -5239,6 +5423,7 @@ void Optimizer::LocalBundleAdjustment(
         vSE3->setId(pKFi->mnId);
         vSE3->setFixed(true);
         optimizer.addVertex(vSE3);
+        ++insertedFixedKFs;
         if (pKFi->mnId > maxKFid)
             maxKFid = pKFi->mnId;
 
@@ -5263,6 +5448,7 @@ void Optimizer::LocalBundleAdjustment(
     // 3. 构建不固定关键帧的节点，并储存对应的MP
     set<KeyFrame *> spAdjustKF(vpAdjustKF.begin(), vpAdjustKF.end());
     numInsertedPoints = 0;
+    size_t insertedAdjustKFs = 0;
     for (KeyFrame *pKFi : vpAdjustKF)
     {
         if (pKFi->isBad() || pKFi->GetMap() != pCurrentMap)
@@ -5275,6 +5461,7 @@ void Optimizer::LocalBundleAdjustment(
         vSE3->setEstimate(g2o::SE3Quat(Tcw.unit_quaternion().cast<double>(), Tcw.translation().cast<double>()));
         vSE3->setId(pKFi->mnId);
         optimizer.addVertex(vSE3);
+        ++insertedAdjustKFs;
         if (pKFi->mnId > maxKFid)
             maxKFid = pKFi->mnId;
 
@@ -5430,6 +5617,7 @@ void Optimizer::LocalBundleAdjustment(
             return;
     // 5. 优化
     optimizer.initializeOptimization();
+    const std::chrono::steady_clock::time_point lbaOptimizeStart = std::chrono::steady_clock::now();
     optimizer.optimize(5);
 
     bool bDoMore = true;
@@ -5480,6 +5668,8 @@ void Optimizer::LocalBundleAdjustment(
         optimizer.initializeOptimization(0);
         optimizer.optimize(10);
     }
+    const std::chrono::steady_clock::time_point lbaOptimizeEnd = std::chrono::steady_clock::now();
+    const double lbaOptimizeMs = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(lbaOptimizeEnd - lbaOptimizeStart).count();
 
     // 7. 删除误差大的点与帧的连接关系
     vector<pair<KeyFrame *, MapPoint *>> vToErase;
@@ -5653,6 +5843,30 @@ void Optimizer::LocalBundleAdjustment(
         pMPi->SetWorldPos(vPoint->estimate().cast<float>());
         pMPi->UpdateNormalAndDepth();
     }
+
+    const size_t poseStateInBytes = (insertedAdjustKFs + insertedFixedKFs) * 7 * sizeof(double);
+    const size_t pointStateInBytes = vpMPs.size() * 3 * sizeof(double);
+    const size_t measurementInBytes = vpEdgesMono.size() * 2 * sizeof(double)
+                                    + vpEdgesStereo.size() * 3 * sizeof(double);
+    const size_t inputBytes = poseStateInBytes + pointStateInBytes + measurementInBytes;
+    const size_t outputBytes = insertedAdjustKFs * 7 * sizeof(float)
+                             + vpMPs.size() * 3 * sizeof(float);
+    const size_t totalBytes = inputBytes + outputBytes;
+
+    VisualLBAIORecord record;
+    record.source = "MergeVisualLBA";
+    record.mainKFId = pMainKF->mnId;
+    record.optKFCount = insertedAdjustKFs;
+    record.fixedKFCount = insertedFixedKFs;
+    record.mapPointCount = vpMPs.size();
+    record.monoEdges = vpEdgesMono.size();
+    record.stereoEdges = vpEdgesStereo.size();
+    record.bodyEdges = 0;
+    record.inputBytes = inputBytes;
+    record.outputBytes = outputBytes;
+    record.totalBytes = totalBytes;
+    record.optimizeMs = lbaOptimizeMs;
+    AppendVisualLBARecord(record);
 }
 
 /**

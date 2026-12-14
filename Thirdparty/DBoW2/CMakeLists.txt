@@ -5,8 +5,20 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS}  -Wall  -O3 -march=native ")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall  -O3 -march=native")
+if(ORB_SLAM3_LOW_MEMORY_BUILD)
+  if(ORB_SLAM3_CAPTURE_DEBUG_SYMBOLS)
+    set(ORB_SLAM3_CAPTURE_DEBUG_FLAG "-g1")
+  else()
+    set(ORB_SLAM3_CAPTURE_DEBUG_FLAG "-g0")
+  endif()
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os ${ORB_SLAM3_CAPTURE_DEBUG_FLAG}")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Os ${ORB_SLAM3_CAPTURE_DEBUG_FLAG}")
+  set(CMAKE_C_FLAGS_RELEASE "-Os -DNDEBUG ${ORB_SLAM3_CAPTURE_DEBUG_FLAG}")
+  set(CMAKE_CXX_FLAGS_RELEASE "-Os -DNDEBUG ${ORB_SLAM3_CAPTURE_DEBUG_FLAG}")
+else()
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS}  -Wall  -O3 -march=native ")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall  -O3 -march=native")
+endif()
 
 set(HDRS_DBOW2
   DBoW2/BowVector.h
