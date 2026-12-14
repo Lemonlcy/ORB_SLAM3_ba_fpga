@@ -26,17 +26,174 @@
 
 #include "sparse_optimizer.h"
 #include <Eigen/LU>
+#include "ba_fpga_capture.h"
+#ifdef G2O_BA_V2_FPGA
+#include "ba_v2/backend.h"
+#endif
+#ifdef G2O_BA_V9_FPGA
+#include "ba_v9/v9_backend.h"
+#endif
+#include <cerrno>
 #include <fstream>
 #include <iomanip>
+#include <cstdlib>
+#include <iostream>
+#include <mutex>
+#include <sys/stat.h>
+#include <ctime>
 
 #include "../stuff/timeutil.h"
 #include "../stuff/macros.h"
 #include "../stuff/misc.h"
 
+#ifdef G2O_USE_SCHUR_FPGA
+#include "schur_fpga_hook.h"
+#endif
+
 namespace g2o {
 
 using namespace std;
 using namespace Eigen;
+
+namespace {
+
+struct SchurIORecord {
+  size_t callId;
+  std::string timestamp;
+  size_t mPoses;
+  size_t nLandmarks;
+  size_t lMeasurements;
+  double mu;
+  size_t fProxyBytes;
+  size_t eProxyBytes;
+  size_t bBytes;
+  size_t dtdProxyBytes;
+  size_t inputBytes;
+  size_t ascBytes;
+  size_t bscBytes;
+  size_t outputBytes;
+  double schurBuildMs;
+};
+
+inline bool EnsureSchurDir(const std::string& path) {
+  if (mkdir(path.c_str(), 0755) == 0) {
+    return true;
+  }
+  return errno == EEXIST;
+}
+
+inline std::string NowLocalTimeString() {
+  const std::time_t now = std::time(NULL);
+  std::tm localTm;
+  localtime_r(&now, &localTm);
+  char buffer[32];
+  std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &localTm);
+  return std::string(buffer);
+}
+
+inline double& SchurLatestLambda() {
+  static double lambda = 0.0;
+  return lambda;
+}
+
+inline void WriteSchurFormatFile() {
+  std::ofstream ofs("Data/Schur/README_format.txt", std::ios::out | std::ios::trunc);
+  if (!ofs.is_open()) {
+    return;
+  }
+
+  ofs << "舒尔补输入输出统计格式说明\n";
+  ofs << "========================\n";
+  ofs << "文件1: schur_io_records.txt（制表符分隔）\n";
+  ofs << "字段说明：\n";
+  ofs << "1) call_id            : 舒尔补统计序号\n";
+  ofs << "2) timestamp          : 本地时间\n";
+  ofs << "3) m_poses            : m，相机块数量（由 for i=1..m 的阻尼块定义）\n";
+  ofs << "4) n_landmarks        : n，空间点块数量\n";
+  ofs << "5) l_measurements     : l，测量边数量\n";
+  ofs << "6) mu                 : 当前阻尼参数\n";
+  ofs << "7) F_proxy_bytes      : 相机相关输入代理字节（由 Hpp 非零元估计）\n";
+  ofs << "8) E_proxy_bytes      : 点相关输入代理字节（由 Hpl 非零元估计）\n";
+  ofs << "9) b_bytes            : 重投影误差右端项向量字节数\n";
+  ofs << "10) DTD_proxy_bytes   : 方向约束代理字节（由 Hll 非零元估计）\n";
+  ofs << "11) input_bytes       : 输入总字节数\n";
+  ofs << "12) Asc_bytes         : 输出系数矩阵 Asc 字节数（Hschur 非零元估计）\n";
+  ofs << "13) bsc_bytes         : 输出右端项 bsc 字节数\n";
+  ofs << "14) output_bytes      : 输出总字节数\n";
+  ofs << "15) schur_build_ms    : 构造 Asc/bsc 的时间（毫秒）\n\n";
+
+  ofs << "说明：\n";
+  ofs << "- m,n 采用块数量定义：m=_numPoses，n=_numLandmarks。\n";
+  ofs << "- F、E、DTD 在 g2o 中未以显式大矩阵直接存储，使用 Hessian 相关稀疏块的非零元字节作为代理统计。\n";
+  ofs << "- output 只统计舒尔补阶段直接产物 Asc 与 bsc，不包含后续回代得到的完整解向量。\n\n";
+
+  ofs << "文件2: schur_io_summary.txt\n";
+  ofs << "- 汇总 input/output 总量与平均值。\n";
+}
+
+inline void AppendSchurRecord(const SchurIORecord& rec) {
+  static std::mutex sMutex;
+  static size_t sTotalCalls = 0;
+  static size_t sTotalInputBytes = 0;
+  static size_t sTotalOutputBytes = 0;
+  static double sTotalBuildMs = 0.0;
+
+  std::lock_guard<std::mutex> lock(sMutex);
+  if (!EnsureSchurDir("Data") || !EnsureSchurDir("Data/Schur")) {
+    return;
+  }
+
+  WriteSchurFormatFile();
+
+  ++sTotalCalls;
+  sTotalInputBytes += rec.inputBytes;
+  sTotalOutputBytes += rec.outputBytes;
+  sTotalBuildMs += rec.schurBuildMs;
+
+  const std::string recordPath = "Data/Schur/schur_io_records.txt";
+  bool needHeader = false;
+  {
+    std::ifstream ifs(recordPath.c_str());
+    needHeader = !ifs.good();
+  }
+
+  std::ofstream ofs(recordPath.c_str(), std::ios::out | std::ios::app);
+  if (ofs.is_open()) {
+    if (needHeader) {
+      ofs << "call_id\ttimestamp\tm_poses\tn_landmarks\tl_measurements\tmu\tF_proxy_bytes\tE_proxy_bytes\tb_bytes\tDTD_proxy_bytes\tinput_bytes\tAsc_bytes\tbsc_bytes\toutput_bytes\tschur_build_ms\n";
+    }
+    ofs << rec.callId << '\t'
+        << rec.timestamp << '\t'
+        << rec.mPoses << '\t'
+        << rec.nLandmarks << '\t'
+        << rec.lMeasurements << '\t'
+        << rec.mu << '\t'
+        << rec.fProxyBytes << '\t'
+        << rec.eProxyBytes << '\t'
+        << rec.bBytes << '\t'
+        << rec.dtdProxyBytes << '\t'
+        << rec.inputBytes << '\t'
+        << rec.ascBytes << '\t'
+        << rec.bscBytes << '\t'
+        << rec.outputBytes << '\t'
+        << rec.schurBuildMs << '\n';
+  }
+
+  const size_t totalBytes = sTotalInputBytes + sTotalOutputBytes;
+  std::ofstream summary("Data/Schur/schur_io_summary.txt", std::ios::out | std::ios::trunc);
+  if (summary.is_open()) {
+    summary << "schur_calls=" << sTotalCalls << '\n';
+    summary << "total_input_bytes=" << sTotalInputBytes << '\n';
+    summary << "total_output_bytes=" << sTotalOutputBytes << '\n';
+    summary << "total_bytes=" << totalBytes << '\n';
+    summary << "avg_input_bytes_per_call=" << (sTotalCalls ? static_cast<double>(sTotalInputBytes) / static_cast<double>(sTotalCalls) : 0.0) << '\n';
+    summary << "avg_output_bytes_per_call=" << (sTotalCalls ? static_cast<double>(sTotalOutputBytes) / static_cast<double>(sTotalCalls) : 0.0) << '\n';
+    summary << "avg_total_bytes_per_call=" << (sTotalCalls ? static_cast<double>(totalBytes) / static_cast<double>(sTotalCalls) : 0.0) << '\n';
+    summary << "avg_schur_build_ms_per_call=" << (sTotalCalls ? sTotalBuildMs / static_cast<double>(sTotalCalls) : 0.0) << '\n';
+  }
+}
+
+}  // namespace
 
 template <typename Traits>
 BlockSolver<Traits>::BlockSolver(LinearSolverType* linearSolver) :
@@ -353,7 +510,44 @@ bool BlockSolver<Traits>::updateStructure(const std::vector<HyperGraph::Vertex*>
 template <typename Traits>
 bool BlockSolver<Traits>::solve(){
   //cerr << __PRETTY_FUNCTION__ << endl;
+  struct SolveThroughputReporter {
+    size_t* calls;
+    size_t* inputBytes;
+    size_t* outputBytes;
+    ~SolveThroughputReporter() {
+      if (!calls || *calls == 0) {
+        return;
+      }
+      const double mib = 1024.0 * 1024.0;
+      std::cerr << "[g2o] BlockSolver::solve summary\n"
+                << "      calls: " << *calls << '\n'
+                << "      input:  " << *inputBytes << " bytes ("
+                << (*inputBytes / mib) << " MiB)\n"
+                << "      output: " << *outputBytes << " bytes ("
+                << (*outputBytes / mib) << " MiB)\n"
+                << "      total:  " << (*inputBytes + *outputBytes) << " bytes ("
+                << ((*inputBytes + *outputBytes) / mib) << " MiB)\n"
+                << "      avg per call: in="
+                << (static_cast<double>(*inputBytes) / static_cast<double>(*calls))
+                << " bytes, out="
+                << (static_cast<double>(*outputBytes) / static_cast<double>(*calls))
+                << " bytes\n";
+    }
+  };
+  static size_t totalSolveCalls = 0;
+  static size_t totalInputBytes = 0;
+  static size_t totalOutputBytes = 0;
+  static size_t totalSchurCalls = 0;
+  static SolveThroughputReporter throughputReporter = {&totalSolveCalls, &totalInputBytes, &totalOutputBytes};
+  (void)throughputReporter;
+
+  size_t solveInputBytes = 0;
+  size_t solveOutputBytes = 0;
   if (! _doSchur){
+    solveInputBytes = _Hpp->nonZeros() * sizeof(double)
+                    + static_cast<size_t>(_xSize) * sizeof(double)
+                    + static_cast<size_t>(_xSize) * sizeof(double);
+    solveOutputBytes = static_cast<size_t>(_xSize) * sizeof(double);
     double t=get_monotonic_time();
     bool ok = _linearSolver->solve(*_Hpp, _x, _b);
     G2OBatchStatistics* globalStats = G2OBatchStatistics::globalStats();
@@ -361,10 +555,81 @@ bool BlockSolver<Traits>::solve(){
       globalStats->timeLinearSolver = get_monotonic_time() - t;
       globalStats->hessianDimension = globalStats->hessianPoseDimension = _Hpp->cols();
     }
+    ++totalSolveCalls;
+    totalInputBytes += solveInputBytes;
+    totalOutputBytes += solveOutputBytes;
     return ok;
   }
 
+  // Optional lossless capture of the damped pure-visual system. Disabled unless
+  // ORB_BA_FPGA_CAPTURE_DIR is set; this does not alter any solver data.
+  const ba_fpga_capture::Ticket baFpgaCapture = ba_fpga_capture::writeInput(
+      *_Hpp, *_Hll, *_Hpl, _b, _optimizer->indexMapping(), _numPoses,
+      _numLandmarks, ba_fpga_capture::context().lambda, _optimizer);
+
   // schur thing
+
+  solveInputBytes = _Hpp->nonZeros() * sizeof(double)
+                  + _Hll->nonZeros() * sizeof(double)
+                  + _Hpl->nonZeros() * sizeof(double)
+                  + static_cast<size_t>(_xSize) * sizeof(double)
+                  + static_cast<size_t>(_xSize) * sizeof(double);
+  solveOutputBytes = static_cast<size_t>(_xSize) * sizeof(double);
+
+#ifdef G2O_BA_V9_FPGA
+  ba_v9::Attempt baV9Attempt;
+  const bool baV9Active = ba_v9::requested();
+  if (baV9Active && Traits::PoseDim == 6 && Traits::LandmarkDim == 3 &&
+      ba_fpga_capture::eligible(_optimizer)) {
+    baV9Attempt = ba_v9::tryBackend(*_Hpp, *_Hll, *_Hpl, _b,
+        _optimizer->indexMapping(), _numPoses, _numLandmarks, _optimizer,
+        [this]() { return _optimizer->terminate(); });
+    if (baV9Attempt.commit && baV9Attempt.x.size() == static_cast<size_t>(_xSize)) {
+      std::copy(baV9Attempt.x.begin(), baV9Attempt.x.end(), _x);
+      ++totalSolveCalls;
+      totalInputBytes += solveInputBytes;
+      totalOutputBytes += solveOutputBytes;
+      return true;
+    }
+    if (ba_v9::disallowCpuFallback()) {
+      // Never enter CPU Schur silently in V9 mode. Identity increment + return false
+      // lets g2o Levenberg reject this trial and increase lambda normally.
+      std::fill(_x, _x + _xSize, 0.0);
+      std::cerr << "[ba-v9] V9_SOLVE_FAILED_NO_FALLBACK: " << baV9Attempt.reason << '\n';
+      return false;
+    }
+  }
+#endif
+
+#ifdef G2O_BA_V2_FPGA
+  ba_v2::Attempt baV2Attempt;
+  if (
+#ifdef G2O_BA_V9_FPGA
+      !baV9Active &&
+#endif
+      Traits::PoseDim == 6 && Traits::LandmarkDim == 3 &&
+      ba_fpga_capture::eligible(_optimizer)) {
+    baV2Attempt = ba_v2::tryBackend(*_Hpp, *_Hll, *_Hpl, _b,
+        _optimizer->indexMapping(), _numPoses, _numLandmarks, _optimizer,
+        [this]() { return _optimizer->terminate(); });
+    if (baV2Attempt.commit && baV2Attempt.x.size() == static_cast<size_t>(_xSize)) {
+      // Only a complete, validated candidate reaches _x. Original H/b are intact
+      // on every fallback; the enclosing LM trial still performs accept/reject.
+      std::copy(baV2Attempt.x.begin(), baV2Attempt.x.end(), _x);
+      ++totalSolveCalls;
+      totalInputBytes += solveInputBytes;
+      totalOutputBytes += solveOutputBytes;
+      return true;
+    }
+    if (ba_v2::fpgaOnly()) {
+      // LM updates x even when solve returns false. Use an identity increment
+      // before its normal reject/pop path; never enter CPU Schur in this mode.
+      std::fill(_x, _x + _xSize, 0.0);
+      std::cerr << "[ba-v2] FPGA_ONLY_SOLVE_FAILED: " << baV2Attempt.reason << '\n';
+      return false;
+    }
+  }
+#endif
 
   // backup the coefficient matrix
   double t=get_monotonic_time();
@@ -375,9 +640,9 @@ bool BlockSolver<Traits>::solve(){
 
   //_DInvSchur->clear();
   memset (_coefficients, 0, _sizePoses*sizeof(double));
-# ifdef G2O_OPENMP
+#if defined(G2O_OPENMP) && !defined(G2O_USE_SCHUR_FPGA)
 # pragma omp parallel for default (shared) schedule(dynamic, 10)
-# endif
+#endif
   for (int landmarkIndex = 0; landmarkIndex < static_cast<int>(_Hll->blockCols().size()); ++landmarkIndex) {
     const typename SparseBlockMatrix<LandmarkMatrixType>::IntBlockMap& marginalizeColumn = _Hll->blockCols()[landmarkIndex];
     assert(marginalizeColumn.size() == 1 && "more than one block in _Hll column");
@@ -404,7 +669,9 @@ bool BlockSolver<Traits>::solve(){
       const PoseLandmarkMatrixType* Bi = it_outer->block;
       assert(Bi);
 
+#ifndef G2O_USE_SCHUR_FPGA
       PoseLandmarkMatrixType BDinv = (*Bi)*(Dinv);
+#endif
       assert(_HplCCS->rowBaseOfBlock(i1) < _sizePoses && "Index out of bounds");
       typename PoseVectorType::MapType Bb(&_coefficients[_HplCCS->rowBaseOfBlock(i1)], Bi->rows());
 #    ifdef G2O_OPENMP
@@ -426,7 +693,12 @@ bool BlockSolver<Traits>::solve(){
         assert(targetColumnIt != _HschurTransposedCCS->blockCols()[i1].end() && targetColumnIt->row == i2 && "invalid iterator, something wrong with the matrix structure");
         PoseMatrixType* Hi1i2 = targetColumnIt->block;//_Hschur->block(i1,i2);
         assert(Hi1i2);
+#ifdef G2O_USE_SCHUR_FPGA
+        schur_fpga::multiplySubtract6x6(
+            Hi1i2->data(), Bi->data(), Dinv.data(), Bj->data());
+#else
         (*Hi1i2).noalias() -= BDinv*Bj->transpose();
+#endif
       }
     }
   }
@@ -437,6 +709,34 @@ bool BlockSolver<Traits>::solve(){
   for (int i=0; i<_sizePoses; ++i){
     _bschur[i]-=_coefficients[i];
   }
+
+  const double schurBuildMs = (get_monotonic_time() - t) * 1000.0;
+  const size_t fProxyBytes = _Hpp->nonZeros() * sizeof(double);
+  const size_t eProxyBytes = _Hpl->nonZeros() * sizeof(double);
+  const size_t bBytes = static_cast<size_t>(_xSize) * sizeof(double);
+  const size_t dtdProxyBytes = _Hll->nonZeros() * sizeof(double);
+  const size_t schurInputBytes = fProxyBytes + eProxyBytes + bBytes + dtdProxyBytes;
+  const size_t ascBytes = _Hschur->nonZeros() * sizeof(double);
+  const size_t bscBytes = static_cast<size_t>(_sizePoses) * sizeof(double);
+  const size_t schurOutputBytes = ascBytes + bscBytes;
+
+  SchurIORecord schurRec;
+  schurRec.callId = ++totalSchurCalls;
+  schurRec.timestamp = NowLocalTimeString();
+  schurRec.mPoses = static_cast<size_t>(_numPoses);
+  schurRec.nLandmarks = static_cast<size_t>(_numLandmarks);
+  schurRec.lMeasurements = _optimizer ? _optimizer->activeEdges().size() : 0;
+  schurRec.mu = SchurLatestLambda();
+  schurRec.fProxyBytes = fProxyBytes;
+  schurRec.eProxyBytes = eProxyBytes;
+  schurRec.bBytes = bBytes;
+  schurRec.dtdProxyBytes = dtdProxyBytes;
+  schurRec.inputBytes = schurInputBytes;
+  schurRec.ascBytes = ascBytes;
+  schurRec.bscBytes = bscBytes;
+  schurRec.outputBytes = schurOutputBytes;
+  schurRec.schurBuildMs = schurBuildMs;
+  AppendSchurRecord(schurRec);
 
   G2OBatchStatistics* globalStats = G2OBatchStatistics::globalStats();
   if (globalStats){
@@ -453,8 +753,16 @@ bool BlockSolver<Traits>::solve(){
   }
   //cerr << "Solve [decompose and solve] = " <<  get_monotonic_time()-t << endl;
 
-  if (! solvedPoses)
+  if (! solvedPoses) {
+#ifdef G2O_BA_V9_FPGA
+    ba_v9::compareShadow(baV9Attempt, _x, _xSize, false);
+#endif
+#ifdef G2O_BA_V2_FPGA
+    ba_v2::compareShadow(baV2Attempt, _x, _xSize, false);
+#endif
+    ba_fpga_capture::writeSolution(baFpgaCapture, false, _x, _xSize);
     return false;
+  }
 
   // _x contains the solution for the poses, now applying it to the landmarks to get the new part of the
   // solution;
@@ -481,6 +789,18 @@ bool BlockSolver<Traits>::solve(){
   _DInvSchur->multiply(xl,cl);
   //_DInvSchur->rightMultiply(xl,cl);
   //cerr << "Solve [landmark delta] = " <<  get_monotonic_time()-t << endl;
+
+  ba_fpga_capture::writeSolution(baFpgaCapture, true, _x, _xSize);
+#ifdef G2O_BA_V9_FPGA
+  ba_v9::compareShadow(baV9Attempt, _x, _xSize, true);
+#endif
+#ifdef G2O_BA_V2_FPGA
+  ba_v2::compareShadow(baV2Attempt, _x, _xSize, true);
+#endif
+
+  ++totalSolveCalls;
+  totalInputBytes += solveInputBytes;
+  totalOutputBytes += solveOutputBytes;
 
   return true;
 }
@@ -563,6 +883,7 @@ bool BlockSolver<Traits>::buildSystem()
 template <typename Traits>
 bool BlockSolver<Traits>::setLambda(double lambda, bool backup)
 {
+  SchurLatestLambda() = lambda;
   if (backup) {
     _diagonalBackupPose.resize(_numPoses);
     _diagonalBackupLandmark.resize(_numLandmarks);

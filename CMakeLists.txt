@@ -7,10 +7,43 @@ ENDIF()
 
 MESSAGE("Build type: " ${CMAKE_BUILD_TYPE})
 
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS}  -Wall   -O3")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall   -O3")
-set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -march=native")
-set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -march=native")
+option(ORB_SLAM3_LOW_MEMORY_BUILD "Reduce compiler RAM use (-Os; Optimizer.cc -O0); use make -j1" OFF)
+option(ORB_SLAM3_CAPTURE_DEBUG_SYMBOLS "Include minimal -g1 symbols in the low-memory BA capture build" OFF)
+option(ORB_SLAM3_BA_V2_OPTIMIZED_ADAPTER "Allow -O1 inlining in Optimizer.cc for the BA v2 adapter (higher compiler RAM)" OFF)
+set(ORB_SLAM3_OPTIMIZER_OPT_LEVEL "0" CACHE STRING "Optimizer.cc optimization for low-memory builds: 0,1,2,s")
+set_property(CACHE ORB_SLAM3_OPTIMIZER_OPT_LEVEL PROPERTY STRINGS 0 1 2 s)
+
+if(ORB_SLAM3_LOW_MEMORY_BUILD)
+  if(NOT ORB_SLAM3_OPTIMIZER_OPT_LEVEL MATCHES "^(0|1|2|s)$")
+    message(FATAL_ERROR "Invalid ORB_SLAM3_OPTIMIZER_OPT_LEVEL")
+  endif()
+  if(ORB_SLAM3_CAPTURE_DEBUG_SYMBOLS)
+    set(ORB_SLAM3_CAPTURE_DEBUG_FLAG "-g1")
+  else()
+    set(ORB_SLAM3_CAPTURE_DEBUG_FLAG "-g0")
+  endif()
+  if(ORB_SLAM3_BA_V2_OPTIMIZED_ADAPTER)
+    set(ORB_SLAM3_OPTIMIZER_INLINE_FLAG "-finline-functions")
+  else()
+    set(ORB_SLAM3_OPTIMIZER_INLINE_FLAG "-fno-inline")
+  endif()
+  message(STATUS "ORB_SLAM3: LOW_MEMORY build (-Os ${ORB_SLAM3_CAPTURE_DEBUG_FLAG}; Optimizer.cc -O${ORB_SLAM3_OPTIMIZER_OPT_LEVEL} ${ORB_SLAM3_OPTIMIZER_INLINE_FLAG})")
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os ${ORB_SLAM3_CAPTURE_DEBUG_FLAG}")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Os ${ORB_SLAM3_CAPTURE_DEBUG_FLAG}")
+  # Release flags appear AFTER CMAKE_*_FLAGS. The default -O3 would otherwise
+  # override -Os and retain the original high-memory optimization passes.
+  set(CMAKE_C_FLAGS_RELEASE "-Os -DNDEBUG ${ORB_SLAM3_CAPTURE_DEBUG_FLAG}")
+  set(CMAKE_CXX_FLAGS_RELEASE "-Os -DNDEBUG ${ORB_SLAM3_CAPTURE_DEBUG_FLAG}")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(src/Optimizer.cc PROPERTIES
+      COMPILE_FLAGS "-O${ORB_SLAM3_OPTIMIZER_OPT_LEVEL} ${ORB_SLAM3_CAPTURE_DEBUG_FLAG} ${ORB_SLAM3_OPTIMIZER_INLINE_FLAG}")
+  endif()
+else()
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS}  -Wall   -O3")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall   -O3")
+  set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -march=native")
+  set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -march=native")
+endif()
 
 # Check C++11 or C++0x support
 include(CheckCXXCompilerFlag)
@@ -29,6 +62,22 @@ else()
 endif()
 
 LIST(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake_modules)
+
+option(ORB_SLAM3_SCHUR_FPGA "Offload Schur kernel3 (B*D^-1*B^T) to PL top_wrapper" OFF)
+option(ORB_SLAM3_CAPTURE_CPU_REFERENCE "Isolated pure CPU BA capture build" OFF)
+option(ORB_SLAM3_BA_V2_FPGA "Compile optional Linux BA v2 backend (runtime defaults OFF)" OFF)
+option(ORB_SLAM3_BA_V9_FPGA "Compile optional Linux BA v9 backend (/dev/ba_v8_0, runtime defaults OFF)" OFF)
+option(ORB_SLAM3_ISOLATED_OUTPUTS "Build ORB/g2o/DBoW2 and examples outside source outputs" OFF)
+if((ORB_SLAM3_BA_V2_FPGA OR ORB_SLAM3_BA_V9_FPGA) AND (ORB_SLAM3_SCHUR_FPGA OR ORB_SLAM3_CAPTURE_CPU_REFERENCE))
+  message(FATAL_ERROR "BA v2 requires legacy FPGA OFF and a separate non-CPU-reference build")
+endif()
+if(ORB_SLAM3_CAPTURE_CPU_REFERENCE AND ORB_SLAM3_SCHUR_FPGA)
+  message(FATAL_ERROR "CPU capture reference requires ORB_SLAM3_SCHUR_FPGA=OFF")
+endif()
+if(ORB_SLAM3_SCHUR_FPGA)
+  message(STATUS "ORB_SLAM3: Schur kernel3 PL acceleration ENABLED (G2O_USE_SCHUR_FPGA)")
+  add_definitions(-DG2O_USE_SCHUR_FPGA)
+endif()
 
 # 要保证整个工程的opencv版本一致，包括dbow，源码以及ros相关的
 # 3 4 都可以正常运行
@@ -117,12 +166,31 @@ include/Settings.h)
 
 add_subdirectory(Thirdparty/g2o)
 
+if(ORB_SLAM3_CAPTURE_CPU_REFERENCE OR ORB_SLAM3_ISOLATED_OUTPUTS)
+  # Build the unchanged vocabulary dependency separately as well; never load
+  # a source-tree .so left over from a different VM/compiler/OpenCV build.
+  add_subdirectory(Thirdparty/DBoW2)
+  set(ORB_DBOW2_LINK DBoW2)
+else()
+  set(ORB_DBOW2_LINK ${PROJECT_SOURCE_DIR}/Thirdparty/DBoW2/lib/libDBoW2.so)
+endif()
+
+if(ORB_SLAM3_SCHUR_FPGA)
+  target_sources(${PROJECT_NAME} PRIVATE src/SchurFpga.cc)
+endif()
+
+if(ORB_SLAM3_SCHUR_FPGA)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/tools)
+  add_executable(schur_fpga_smoke_test tools/schur_fpga_smoke_test.cc)
+  target_include_directories(schur_fpga_smoke_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+endif()
+
 target_link_libraries(${PROJECT_NAME}
 ${OpenCV_LIBS}
 ${EIGEN3_LIBS}
 ${Pangolin_LIBRARIES}
-${PROJECT_SOURCE_DIR}/Thirdparty/DBoW2/lib/libDBoW2.so
-${PROJECT_SOURCE_DIR}/Thirdparty/g2o/lib/libg2o.so
+${ORB_DBOW2_LINK}
+g2o
 -lboost_serialization
 -lcrypto
 )
@@ -389,4 +457,17 @@ if(realsense2_FOUND)
     add_executable(stereo_inertial_realsense_D435i_old
             Examples_old/Stereo-Inertial/stereo_inertial_realsense_D435i.cc)
     target_link_libraries(stereo_inertial_realsense_D435i_old ${PROJECT_NAME})
+endif()
+
+# Keep capture artifacts out of the existing source-tree build outputs.
+if(ORB_SLAM3_CAPTURE_CPU_REFERENCE OR ORB_SLAM3_ISOLATED_OUTPUTS)
+  foreach(capture_lib ORB_SLAM3 g2o DBoW2)
+    set_target_properties(${capture_lib} PROPERTIES
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+      ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+  endforeach()
+  foreach(capture_example stereo_euroc stereo_kitti stereo_tum_vi rgbd_tum mono_tum)
+    set_target_properties(${capture_example} PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  endforeach()
 endif()

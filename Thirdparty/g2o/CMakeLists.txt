@@ -54,8 +54,18 @@ IF(OPENMP_FOUND AND G2O_USE_OPENMP)
 ENDIF(OPENMP_FOUND AND G2O_USE_OPENMP)
 
 # Compiler specific options for gcc
-SET(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -march=native")
-SET(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -march=native")
+IF(ORB_SLAM3_LOW_MEMORY_BUILD)
+  IF(ORB_SLAM3_CAPTURE_DEBUG_SYMBOLS)
+    SET(ORB_SLAM3_CAPTURE_DEBUG_FLAG "-g1")
+  ELSE()
+    SET(ORB_SLAM3_CAPTURE_DEBUG_FLAG "-g0")
+  ENDIF()
+  SET(CMAKE_CXX_FLAGS_RELEASE "-Os -DNDEBUG ${ORB_SLAM3_CAPTURE_DEBUG_FLAG}")
+  SET(CMAKE_C_FLAGS_RELEASE "-Os -DNDEBUG ${ORB_SLAM3_CAPTURE_DEBUG_FLAG}")
+ELSE()
+  SET(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -march=native")
+  SET(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -march=native")
+ENDIF()
 # SET(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3")
 # SET(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3")
 
@@ -100,6 +110,8 @@ g2o/types/se3quat.h
 g2o/types/se3_ops.h
 g2o/types/se3_ops.hpp
 #core
+g2o/core/ba_capture_context.h
+g2o/core/ba_capture_context.cpp
 g2o/core/base_edge.h
 g2o/core/base_binary_edge.h
 g2o/core/hyper_graph_action.cpp
@@ -176,3 +188,34 @@ g2o/stuff/string_tools.cpp
 g2o/stuff/property.cpp       
 g2o/stuff/property.h       
 )
+
+if(ORB_SLAM3_BA_V2_FPGA)
+  target_compile_definitions(g2o PUBLIC G2O_BA_V2_FPGA)
+  target_sources(g2o PRIVATE
+    g2o/core/ba_v2/core.cpp
+    g2o/core/ba_v2/backend.cpp
+    g2o/core/ba_v2/linux_transport.cpp)
+  # These three translation units are small and are the production FPGA
+  # packing/transport path.  Do not leave these at the repository-wide
+  # low-memory -Os setting; per-record FP64 conversion and validation dominate
+  # candidate007.  Keep IEEE semantics (no fast-math).
+  set_source_files_properties(
+    g2o/core/ba_v2/core.cpp
+    g2o/core/ba_v2/backend.cpp
+    g2o/core/ba_v2/linux_transport.cpp
+    PROPERTIES COMPILE_FLAGS "-O3 -finline-functions")
+endif()
+
+
+if(ORB_SLAM3_BA_V9_FPGA)
+  target_compile_definitions(g2o PUBLIC G2O_BA_V9_FPGA)
+  target_sources(g2o PRIVATE
+    g2o/core/ba_v9/v9_native_packer.cpp
+    g2o/core/ba_v9/v9_transport.cpp
+    g2o/core/ba_v9/v9_backend.cpp)
+  set_source_files_properties(
+    g2o/core/ba_v9/v9_native_packer.cpp
+    g2o/core/ba_v9/v9_transport.cpp
+    g2o/core/ba_v9/v9_backend.cpp
+    PROPERTIES COMPILE_FLAGS "-O3 -finline-functions")
+endif()
